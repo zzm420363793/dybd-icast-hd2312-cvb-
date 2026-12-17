@@ -1,0 +1,72 @@
+--- a/drivers/media/usb/icast/icast-fe.c
++++ b/drivers/media/usb/icast/icast-fe.c
+@@ -9,6 +9,16 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/version.h>
++#include <linux/jiffies.h>
++
++/* QAM/constellation switch auto-relock (1001 final 971 port).
++ * The SMIT firmware does not re-acquire by itself after the
++ * modulator changes QAM, and tvheadend does not re-tune because
++ * the mux config is unchanged. Re-issue cmd9 TUNE after a
++ * sustained loss of lock.
++ */
++#define ICAST_UNLOCK_CONFIRM_MS   750
++#define ICAST_RELOCK_COOLDOWN_MS 5000
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+ #include <dvb_frontend.h>
+@@ -31,6 +41,9 @@
+   u8 lock;
+   u8 strength;
+   u16 snr;
++  unsigned long unlock_since;
++  unsigned long last_relock;
++  u8 relock_pending;   /* bypass the same-frequency short-circuit */
+ };
+ 
+ /* 2026-11-16e 实验：DTMB tune 后补发「启动 TS 输出」命令。
+@@ -234,7 +247,7 @@
+   /* ICast_IDEMPOTENT_TUNE: 内核 zigzag 会对同频反复回调 set_frontend，
+    * 每回调一次就重发 cmd9 会把 DSP 解调重置，导致永远锁不上。
+    * force_retune=1 时跳过该短路（做参数实验用）。 */
+-  if (!force_retune && priv_early &&
++  if (!force_retune && priv_early && !priv_early->relock_pending &&
+       priv_early->frequency == fe->dtv_property_cache.frequency &&
+       fe->dtv_property_cache.frequency != 0)
+     return 0;
+@@ -420,6 +433,33 @@
+     if (sn > 30) priv->snr = (u8)buf[30];
+     if (sn > 31) priv->strength = (u8)buf[31];
+   }
++
++  /* Auto relock after a sustained loss of lock.
++   * The cooldown is advanced ONLY here: the DVB core zigzag calls
++   * set_frontend periodically, and refreshing last_relock there
++   * would prevent the auto-relock from ever firing.
++   */
++  if (priv->lock) {
++    priv->unlock_since = 0;
++  } else if (priv->frequency) {
++    if (!priv->unlock_since)
++      priv->unlock_since = jiffies;
++    if (time_after(jiffies, priv->unlock_since +
++                   msecs_to_jiffies(ICAST_UNLOCK_CONFIRM_MS)) &&
++        time_after(jiffies, priv->last_relock +
++                   msecs_to_jiffies(ICAST_RELOCK_COOLDOWN_MS)) &&
++        fe->dtv_property_cache.frequency >= 10000000u &&
++        fe->dtv_property_cache.frequency <= 862000000u) {
++      priv->unlock_since = 0;
++      priv->last_relock = jiffies;
++      pr_info("icast: lock lost, re-issuing TUNE %u kHz (mod=%d)\n",
++              (u32)(fe->dtv_property_cache.frequency / 1000),
++              (int)fe->dtv_property_cache.modulation);
++      priv->relock_pending = 1;
++      icast_fe_set_frontend(fe);
++      priv->relock_pending = 0;
++    }
++  }
+   return 0;
+ }
+ 

@@ -1,0 +1,64 @@
+--- a/drivers/media/usb/dvb-usb-v2/dvb_usb.h
++++ b/drivers/media/usb/dvb-usb-v2/dvb_usb.h
+@@ -98,6 +98,7 @@
+ 
+ struct dvb_usb_device;
+ struct dvb_usb_adapter;
++struct usb_data_stream;
+ 
+ /**
+  * struct dvb_usb_driver_info - structure for carrying all needed data from the
+@@ -179,6 +180,8 @@
+ 	u8 pid_filter_count;
+ 	int (*pid_filter_ctrl) (struct dvb_usb_adapter *, int);
+ 	int (*pid_filter) (struct dvb_usb_adapter *, int, u16, int);
++	void (*stream_complete)(struct usb_data_stream *stream, u8 *buffer,
++				size_t length);
+ 
+ 	struct usb_data_stream_properties stream;
+ };
+--- a/drivers/media/usb/dvb-usb-v2/dvb_usb_core.c
++++ b/drivers/media/usb/dvb-usb-v2/dvb_usb_core.c
+@@ -226,7 +226,8 @@
+ 
+ 	adap->stream.udev = adap_to_d(adap)->udev;
+ 	adap->stream.user_priv = adap;
+-	adap->stream.complete = dvb_usb_data_complete;
++	adap->stream.complete = adap->props->stream_complete ?:
++				 dvb_usb_data_complete;
+ 
+ 	return usb_urb_initv2(&adap->stream, &adap->props->stream);
+ }
+@@ -278,17 +279,21 @@
+ 		stream_props = adap->props->stream;
+ 	}
+ 
+-	switch (adap->ts_type) {
+-	case DVB_USB_FE_TS_TYPE_204:
+-		adap->stream.complete = dvb_usb_data_complete_204;
+-		break;
+-	case DVB_USB_FE_TS_TYPE_RAW:
+-		adap->stream.complete = dvb_usb_data_complete_raw;
+-		break;
+-	case DVB_USB_FE_TS_TYPE_188:
+-	default:
+-		adap->stream.complete = dvb_usb_data_complete;
+-		break;
++	if (adap->props->stream_complete) {
++		adap->stream.complete = adap->props->stream_complete;
++	} else {
++		switch (adap->ts_type) {
++		case DVB_USB_FE_TS_TYPE_204:
++			adap->stream.complete = dvb_usb_data_complete_204;
++			break;
++		case DVB_USB_FE_TS_TYPE_RAW:
++			adap->stream.complete = dvb_usb_data_complete_raw;
++			break;
++		case DVB_USB_FE_TS_TYPE_188:
++		default:
++			adap->stream.complete = dvb_usb_data_complete;
++			break;
++		}
+ 	}
+ 
+ 	/* submit USB streaming packets */

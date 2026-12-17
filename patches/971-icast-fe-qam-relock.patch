@@ -1,0 +1,88 @@
+--- a/icast-fe.c
++++ b/icast-fe.c
+@@ -9,6 +9,14 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/version.h>
++#include <linux/jiffies.h>
++
++/* 失锁自动重锁（2026-12-14）：码流机改 QAM / 星座后固件不会自己重捕获，
++ * 而 tvheadend 在发射端参数变化时不会重新 tune（mux 配置没变），
++ * 表现为「必须重启 tvheadend 才能锁新的 QAM」。HD2312 固件自动跟踪，
++ * 所以没有这个问题；这里在驱动侧补上自动重发 TUNE。 */
++#define ICAST_UNLOCK_CONFIRM_MS   750
++#define ICAST_RELOCK_COOLDOWN_MS 5000
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)
+ #include <dvb_frontend.h>
+@@ -31,6 +39,8 @@
+   u8 lock;
+   u8 strength;
+   u16 snr;
++  unsigned long unlock_since;
++  unsigned long last_relock;
+ };
+ 
+ static int icast_fe_init(struct dvb_frontend *fe)
+@@ -143,27 +153,49 @@
+   	0x47, 0x53, 0x54, 0x41
+   };
+   u8 buf[900];
++  int locked = 0;
+ 
++  *status = 0;
+   smit_set(priv->dev->udev, 0xA0u, cmd12, 20, 50);
+ 
+-  if ( smit_tuner_stat(priv->dev->udev, buf, 5) != 32 )
++  if ( smit_tuner_stat(priv->dev->udev, buf, 5) == 32 )
+   {
+-    return 0;
++    priv->lock = (u8)buf[29];
++
++    if ( buf[29] )
++    {
++      *status = FE_HAS_SIGNAL | FE_HAS_LOCK;
++      locked = 1;
++      /* 不要用 GSTA 的 kHz 值覆盖 priv->frequency（set_frontend 存的是 Hz）：
++       * get_frontend 会把它回填 dtv_property_cache，下一次只改调制参数的
++       * tune 就会用错频率，这也是「改 QAM 后锁不上」的隐藏一环。 */
++      priv->snr = (u8)buf[30];
++      priv->strength = (u8)buf[31];
++    }
+   }
+-  priv->lock = (u8)buf[29];
+ 
+-  if ( buf[29] == 0 )
++  if ( locked )
+   {
+-    *status = 0;
++    priv->unlock_since = 0;
+   }
+-  else
++  else if ( priv->frequency )
+   {
+-    *status = FE_HAS_SIGNAL | FE_HAS_LOCK;
+-
+-		priv->frequency = (buf[19]<<24) + (buf[18]<<16) + (buf[17]<<8) + buf[16];
+-    priv->snr = (u8)buf[30];
+-    priv->strength = (u8)buf[31];
+-//    printk("buf[30]=%02X buf[31]=%02X", buf[30], buf[31]);
++    if ( !priv->unlock_since )
++      priv->unlock_since = jiffies;
++    if ( time_after(jiffies, priv->unlock_since +
++                    msecs_to_jiffies(ICAST_UNLOCK_CONFIRM_MS)) &&
++         time_after(jiffies, priv->last_relock +
++                    msecs_to_jiffies(ICAST_RELOCK_COOLDOWN_MS)) &&
++         fe->dtv_property_cache.frequency >= 10 * MHz &&
++         fe->dtv_property_cache.frequency <= 862 * MHz )
++    {
++      priv->unlock_since = 0;
++      priv->last_relock = jiffies;
++      pr_info("icast: lock lost, re-issuing TUNE %u kHz (mod=%d)\n",
++              (u32)(fe->dtv_property_cache.frequency / 1000),
++              (int)fe->dtv_property_cache.modulation);
++      icast_fe_set_frontend(fe);
++    }
+   }
+   return 0;
+ }

@@ -1,0 +1,41 @@
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
+
+PKG_NAME:=kmod-dvb-usb-hd2312
+PKG_VERSION:=1.0
+PKG_RELEASE:=1
+
+PKG_MAINTAINER:=hanwckf
+PKG_LICENSE:=GPL-2.0
+
+include $(INCLUDE_DIR)/package.mk
+
+define KernelPackage/dvb-usb-hd2312
+  SUBMENU:=DVB Drivers
+  TITLE:=HD2312 DTMB USB DVB driver (dvb-usb-v2)
+  DEPENDS:=+kmod-usb-core +kmod-dvb-usb-v2
+  FILES:=$(PKG_BUILD_DIR)/dvb-usb-hd2312.ko
+  AUTOLOAD:=$(call AutoProbe,dvb-usb-hd2312)
+endef
+
+define KernelPackage/dvb-usb-hd2312/description
+ HDIC HD2312 DTMB/DMB-TH USB receiver driver (dvb-usb-v2), synced from 1002.
+ Replaces the legacy hanwckf hd2312.ko + hd2312-fe.ko pair with the single
+ dvb-usb-hd2312.ko module. USB ID 04b4:1004.
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	+$(MAKE) $(PKG_JOBS) -C "$(LINUX_DIR)" \
+		ARCH="$(LINUX_KARCH)" \
+		CROSS_COMPILE="$(TARGET_CROSS)" \
+		KDIR="$(LINUX_DIR)" \
+		M="$(PKG_BUILD_DIR)" \
+		modules
+endef
+
+$(eval $(call KernelPackage,dvb-usb-hd2312))

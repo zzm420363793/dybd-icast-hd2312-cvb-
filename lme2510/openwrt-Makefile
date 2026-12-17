@@ -1,0 +1,39 @@
+include $(TOPDIR)/rules.mk
+include $(INCLUDE_DIR)/kernel.mk
+
+PKG_NAME:=dvb-lme2510-dtmb
+PKG_VERSION:=1.0
+PKG_RELEASE:=1
+
+include $(INCLUDE_DIR)/package.mk
+
+define KernelPackage/dvb-lme2510-dtmb
+  SUBMENU:=DVB
+  DEFAULT:=y
+  TITLE:=LME2510C DTMB USB DVB driver (dvb-usb-v2)
+  FILES:=$(PKG_BUILD_DIR)/dvb-usb-lme2510-dtmb.ko
+  AUTOLOAD:=$(call AutoProbe,dvb-usb-lme2510-dtmb)
+  DEPENDS:=+kmod-usb-core +kmod-dvb-usb-v2
+endef
+
+define KernelPackage/dvb-lme2510-dtmb/description
+ LME2510C DTMB USB receiver driver (dvb-usb-v2, LGS8GL5 + MAX2165),
+ synced from 1002. Includes stable TS streaming fixes and QAM-switch
+ auto relock.
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	+$(MAKE) $(PKG_JOBS) -C "$(LINUX_DIR)" \
+		ARCH="$(LINUX_KARCH)" \
+		CROSS_COMPILE="$(TARGET_CROSS)" \
+		KDIR="$(LINUX_DIR)" \
+		M="$(PKG_BUILD_DIR)" \
+		modules
+endef
+
+$(eval $(call KernelPackage,dvb-lme2510-dtmb))

@@ -1,0 +1,272 @@
+--- a/drivers/media/usb/dvb-usb-v2/lme2510-dtmb.c
++++ b/drivers/media/usb/dvb-usb-v2/lme2510-dtmb.c
+@@ -54,6 +54,13 @@
+ #define LME2510_DTMB_FIRMWARE_PAYLOAD_SIZE 50
+ #define LME2510_DTMB_TS_BUFFER_SIZE 4096
+ #define LME2510_DTMB_STREAM_STALE_MS 2000
++/* 失锁恢复（2026-12-14）：状态帧 LOCK=0 或 TS 端点停摆须持续这么久才动作，
++ * 避免 INT URB 被 TS 抢占时的瞬时误判重新触发 12-09 的 zigzag 死循环。 */
++#define LME2510_DTMB_UNLOCK_CONFIRM_MS 750
++/* TS 端点连续无数据判为停摆（正常出流是连续 bulk，间隙远小于此） */
++#define LME2510_DTMB_TS_STALL_MS 3000
++/* 两次自动重锁的最小间隔；acquire 本身约 8s，这里主要给失败后退避 */
++#define LME2510_DTMB_RELOCK_COOLDOWN_MS 5000
+ 
+ /* EP 0x8a 状态包布局（厂商固件，8 字节）：
+  *   p[0]=0xbb p[1]=0x05 p[2]=lock p[3]=信号电平 p[4]=质量/SNR 原始值
+@@ -96,6 +103,10 @@
+ 	bool initialized;
+ 	bool tuned;
+ 	u32 tuned_frequency; /* Hz of last successful tune; 0 = none */
++	unsigned long unlock_since;  /* jiffies; 0 = stream healthy */
++	unsigned long last_relock;   /* jiffies of last recovery attempt */
++	unsigned long last_ts_data;  /* jiffies of last non-empty TS payload */
++	u8 relock_failures;          /* consecutive failed recovery attempts */
+ };
+ 
+ static int lme2510_dtmb_start_status(struct lme2510_dtmb_state *state);
+@@ -976,6 +987,33 @@
+ 	       time_before(jiffies, updated + msecs_to_jiffies(30000));
+ }
+ 
++/*
++ * 出流期间禁止读 demod 寄存器（2026-12-13 Windows 抓包结论：读 0x4b/0xa4
++ * 会让 demod 持续重锁、TS 变成 188 对齐的垃圾）。真实锁状态只能被动观测：
++ *   - EP 0x8a 状态帧 p[2]=LOCK（厂商固件自己报告的解调锁）
++ *   - EP 0x88 TS 端点是否还在吐数据
++ * 两者都是零 USB 控制流量，不干扰 demod。
++ *
++ * 用途：码流机在同频点改 QAM / 码率 / 交织后，LGS8GL5 是按 tune 时
++ * finalize_lock() 写入的 detected 参数工作的，不会自己换制式；
++ * 必须重新走一遍 acquire 才能刷新检测参数并恢复 TS。
++ */
++static bool
++lme2510_dtmb_stream_unlocked(const struct lme2510_dtmb_state *state,
++			     const struct lme2510_dtmb_status *status,
++			     unsigned long updated)
++{
++	unsigned long last_ts = READ_ONCE(state->last_ts_data);
++	bool status_unlocked = status->valid && updated && status->lock == 0 &&
++		time_before(jiffies,
++			    updated + msecs_to_jiffies(LME2510_DTMB_STREAM_STALE_MS));
++	bool ts_stalled = READ_ONCE(state->stream_requested) && last_ts &&
++		time_after(jiffies,
++			   last_ts + msecs_to_jiffies(LME2510_DTMB_TS_STALL_MS));
++
++	return status_unlocked || ts_stalled;
++}
++
+ static void
+ lme2510_dtmb_set_statistics(struct dtv_frontend_properties *properties,
+ 			    const struct lme2510_dtmb_status *stream_status,
+@@ -1061,6 +1099,54 @@
+ 	return ret;
+ }
+ 
++/* 连续失败退避：无信号时不要每 5s 就重走一次 ~4s 的 acquire。
++ * 上层主动 set_frontend 会把失败计数清零，保证改 QAM 后仍能快速恢复。 */
++static unsigned int
++lme2510_dtmb_relock_cooldown_ms(const struct lme2510_dtmb_state *state)
++{
++	static const unsigned int table[] = {
++		LME2510_DTMB_RELOCK_COOLDOWN_MS,
++		LME2510_DTMB_RELOCK_COOLDOWN_MS,
++		10000, 15000, 20000
++	};
++
++	return table[min_t(u8, state->relock_failures,
++			   ARRAY_SIZE(table) - 1)];
++}
++
++/*
++ * 失锁后完整重走 acquire：遍历 capture mode、刷新 detected_parameters，
++ * 再把 TS 流按原来的订阅状态恢复。调用者持有 tune_lock。
++ * 与 set_frontend 的正常路径区别：这里无条件强制 tune() 走完整路径
++ * （同频幂等只在确实锁着时生效）。
++ */
++static int lme2510_dtmb_relock_locked(struct dvb_frontend *frontend,
++				      u32 frequency)
++{
++	struct lme2510_dtmb_state *state = frontend->demodulator_priv;
++	bool stream_requested = READ_ONCE(state->stream_requested);
++	int ret;
++
++	if (stream_requested) {
++		ret = lme2510_dtmb_stop_stream_locked(state);
++		if (ret)
++			return ret;
++	}
++	state->tuned = false;
++	state->tuned_frequency = 0;
++	lme2510_dtmb_invalidate_stats(frontend);
++	ret = lme2510_dtmb_tune(state, frequency);
++	if (ret) {
++		if (state->relock_failures < 4)
++			state->relock_failures++;
++		return ret;
++	}
++	state->relock_failures = 0;
++	if (stream_requested)
++		ret = lme2510_dtmb_start_stream_locked(frontend);
++	return ret;
++}
++
+ static int lme2510_dtmb_set_frontend(struct dvb_frontend *frontend)
+ {
+ 	struct lme2510_dtmb_state *state = frontend->demodulator_priv;
+@@ -1075,10 +1161,16 @@
+ 		ret = -ENODEV;
+ 		goto unlock;
+ 	}
++	/* 上层主动 tune（改 QAM / 重新订阅）意味着参数可能变了，
++	 * 清掉自动重锁的失败退避，让它下一次立刻有机会重来。 */
++	state->relock_failures = 0;
+ 	/* r17: leave an already-locked stream untouched on same-frequency
+ 	 * re-entry; stop/start alone also drops the TS feed.
++	 * 例外：已经观测到失锁（unlock_since）时必须放行完整重锁，
++	 * 否则 tvheadend 改 QAM 后重 tune 也会被幂等吞掉，永远不出流。
+ 	 */
+-	if (state->tuned && state->tuned_frequency == frequency) {
++	if (state->tuned && state->tuned_frequency == frequency &&
++	    !state->unlock_since) {
+ 		ret = 0;
+ 		goto unlock;
+ 	}
+@@ -1120,9 +1212,41 @@
+ 	}
+ 	lme2510_dtmb_status_snapshot(state, &stream_status, &updated);
+ 	status_live = lme2510_dtmb_status_is_displayable(&stream_status, updated);
+-	if (atomic_read(&state->streaming)) {
+-		if (!state->tuned)
+-			goto unlock;
++	if (READ_ONCE(state->stream_requested) ||
++	    atomic_read(&state->streaming)) {
++		if (!state->tuned) {
++			u32 frequency = properties->frequency ?
++				properties->frequency : state->tuned_frequency;
++
++			/* 首次/上次 tune 没锁上（码流机改 QAM 后的典型状态）：
++			 * 也按冷却自动重试 acquire，否则只有重启 tvheadend 才恢复。 */
++			if (frequency >= 450 * MHz && frequency <= 880 * MHz &&
++			    time_after(jiffies, state->last_relock +
++				msecs_to_jiffies(lme2510_dtmb_relock_cooldown_ms(state)))) {
++				state->last_relock = jiffies;
++				dev_info(&state->d->udev->dev,
++					 "lme: frontend not tuned, re-acquiring %u kHz\n",
++					 frequency / 1000);
++				ret = lme2510_dtmb_relock_locked(frontend,
++								 frequency);
++				if (ret) {
++					dev_info(&state->d->udev->dev,
++						 "lme: re-acquire failed: %d\n",
++						 ret);
++					ret = 0;
++				} else {
++					dev_info(&state->d->udev->dev,
++						 "lme: re-acquired, detected=0x%02x\n",
++						 state->detected_parameters);
++				}
++				lme2510_dtmb_status_snapshot(state,
++					&stream_status, &updated);
++				status_live = lme2510_dtmb_status_is_displayable(
++					&stream_status, updated);
++			}
++			if (!state->tuned)
++				goto unlock;
++		}
+ 		/* 2026-12-13: Windows userland never reads the demod registers
+ 		 * while TS is flowing (0 reads in the whole capture).  Reading
+ 		 * 0x4b/0xa4/0xa2/0x37/0x7c here disturbs the demod and makes
+@@ -1131,6 +1255,55 @@
+ 		 * finalize_lock() at tune time instead; no USB traffic at all.
+ 		 */
+ 		locked = state->tuned;
++		if (lme2510_dtmb_stream_unlocked(state, &stream_status,
++						 updated)) {
++			if (!state->unlock_since)
++				state->unlock_since = jiffies;
++			if (time_after(jiffies, state->unlock_since +
++				msecs_to_jiffies(LME2510_DTMB_UNLOCK_CONFIRM_MS))) {
++				u32 frequency = properties->frequency ?
++					properties->frequency :
++					state->tuned_frequency;
++				unsigned long ts_age = jiffies_to_msecs(
++					jiffies - READ_ONCE(state->last_ts_data));
++
++				if (frequency >= 450 * MHz &&
++				    frequency <= 880 * MHz &&
++				    time_after(jiffies, state->last_relock +
++					msecs_to_jiffies(lme2510_dtmb_relock_cooldown_ms(state)))) {
++					state->unlock_since = 0;
++					state->last_relock = jiffies;
++					dev_info(&state->d->udev->dev,
++						 "lme: stream lock lost (status lock=%u, ts idle=%lu ms), re-acquiring %u kHz\n",
++						 stream_status.lock, ts_age,
++						 frequency / 1000);
++					ret = lme2510_dtmb_relock_locked(
++						frontend, frequency);
++					if (ret) {
++						dev_info(&state->d->udev->dev,
++							 "lme: re-acquire failed: %d\n",
++							 ret);
++						state->tuned = false;
++						ret = 0;
++						goto unlock;
++					}
++					dev_info(&state->d->udev->dev,
++						 "lme: re-acquired, detected=0x%02x\n",
++						 state->detected_parameters);
++					lme2510_dtmb_status_snapshot(state,
++						&stream_status, &updated);
++					status_live =
++						lme2510_dtmb_status_is_displayable(
++							&stream_status, updated);
++				} else {
++					/* 冷却中：如实上报未锁，别再骗上层 */
++					state->tuned = false;
++					locked = false;
++				}
++			}
++		} else {
++			state->unlock_since = 0;
++		}
+ 	} else {
+ 		ret = lme2510_dtmb_demod_read(state, LME2510_DTMB_REG_SIGNAL, &signal);
+ 		if (ret)
+@@ -1143,6 +1316,10 @@
+ 		if (signal & BIT(7))
+ 			*status |= FE_HAS_CARRIER;
+ 		locked = (signal & BIT(7)) && (lock & 0x03) == 0x01;
++		/* 未开流时能安全读寄存器：真实失锁要清掉幂等缓存，
++		 * 否则上层重 tune 会被 r17 同频跳过吞掉。 */
++		if (!locked)
++			state->tuned = false;
+ 	}
+ 	if (locked) {
+ 		*status = FE_HAS_SIGNAL | FE_HAS_CARRIER | FE_HAS_VITERBI |
+@@ -1325,6 +1502,7 @@
+ 	if (!atomic_read(&state->streaming) || !length)
+ 		return;
+ 
++	WRITE_ONCE(state->last_ts_data, jiffies);
+ 	dvb_dmx_swfilter(&adapter->demux, data, length);
+ }
+ 
+@@ -1359,6 +1537,8 @@
+ 
+ 	atomic_set(&state->streaming, 0);
+ 	WRITE_ONCE(state->status_active, false);
++	WRITE_ONCE(state->last_ts_data, 0);
++	state->unlock_since = 0;
+ 	if (state->status_urb)
+ 		usb_kill_urb(state->status_urb);
+ 	if (state->transport_active && !state->disconnected) {
+@@ -1387,6 +1567,8 @@
+ 
+ 	atomic_set(&state->streaming, 0);
+ 	WRITE_ONCE(state->status_active, false);
++	WRITE_ONCE(state->last_ts_data, jiffies);
++	state->unlock_since = 0;
+ 	if (state->status_urb)
+ 		usb_kill_urb(state->status_urb);
+ 	lme2510_dtmb_reset_stream(state);
